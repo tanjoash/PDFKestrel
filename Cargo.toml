@@ -5,3 +5,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+eframe = "0.38.0"
+image = { version = "0.25", default-features = false, features = ["png"] }
+pdfium-render = "0.9.7"
+rfd = "0.18.0"
