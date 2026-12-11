@@ -9,3 +9,6 @@ eframe = "0.38.0"
 image = { version = "0.25", default-features = false, features = ["png"] }
 pdfium-render = "0.9.7"
 rfd = "0.18.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+muda = { version = "0.22.2", default-features = false }

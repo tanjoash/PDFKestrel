@@ -1,21 +1,46 @@
 use image::DynamicImage;
 use pdfium_render::prelude::*;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-pub fn render_first_page(file_path: &Path) -> Result<DynamicImage, PdfiumError> {
+#[derive(Debug)]
+pub struct PageInfo {
+    pub width: f32,
+    pub height: f32,
+}
+
+pub fn init_pdfium() -> Result<Pdfium, PdfiumError> {
     let pdfium_library_path: PathBuf = Pdfium::pdfium_platform_library_name_at_path("./");
     let binding: Box<dyn PdfiumLibraryBindings> = Pdfium::bind_to_library(pdfium_library_path)?;
     let pdfium: Pdfium = Pdfium::new(binding);
 
-    let pdf: PdfDocument<'_> = pdfium.load_pdf_from_file(file_path, None)?;
+    Ok(pdfium)
+}
 
-    let page1: PdfPage<'_> = pdf.pages().get(0)?;
+pub fn get_page_info(pdf: &PdfDocument<'_>) -> Result<Vec<PageInfo>, PdfiumError> {
+    let mut page_info: Vec<PageInfo> = Vec::new();
 
-    let render_config: PdfRenderConfig = PdfRenderConfig::new()
-        .set_target_width(1000)
-        .set_maximum_height(2000);
+    for index in 0..pdf.pages().len() {
+        let page = pdf.pages().page_size(index)?;
 
-    let render: PdfBitmap<'_> = page1.render_with_config(&render_config)?;
+        let info = PageInfo {
+            width: page.width().value,
+            height: page.height().value,
+        };
+
+        page_info.push(info);
+    }
+
+    Ok(page_info)
+}
+
+pub fn render_page(
+    pdf: &PdfDocument<'_>,
+    index: PdfPageIndex,
+    render_config: &PdfRenderConfig,
+) -> Result<DynamicImage, PdfiumError> {
+    let page = pdf.pages().get(index)?;
+
+    let render: PdfBitmap<'_> = page.render_with_config(render_config)?;
 
     let image: DynamicImage = render.as_image()?;
 
