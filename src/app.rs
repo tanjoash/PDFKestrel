@@ -3,25 +3,46 @@ use rfd::FileDialog;
 
 use std::path::PathBuf;
 
-use std::collections::HashSet;
 use std::sync::mpsc::{Receiver, Sender};
 
 use crate::menu;
 use crate::pdf;
 use crate::renderer::{self, RenderRequest, RenderResult};
 
+enum PageRenderState {
+    Unrendered,
+    Ready(egui::TextureHandle),
+    Failed,
+}
+
+struct Page {
+    display_size: egui::Vec2,
+    render_state: PageRenderState,
+}
+
+impl Page {
+    fn new(info: pdf::PageInfo) -> Self {
+        let scale = (1000.0 / info.width).min(2000.0 / info.height);
+        let size = egui::vec2(info.width * scale, info.height * scale);
+
+        Self {
+            display_size: size,
+            render_state: PageRenderState::Unrendered,
+        }
+    }
+}
+
 pub struct PdfKestrelApp {
     _menu: muda::Menu,
     file_path: Option<PathBuf>,
-    page_textures: Vec<Option<egui::TextureHandle>>,
-    page_info: Vec<pdf::PageInfo>,
     scroll_to_page: Option<usize>,
+    pages: Vec<Page>,
+    cached_pages: Vec<usize>,
 
     render_tx: Sender<RenderRequest>,
     render_rx: Receiver<RenderResult>,
     document_id: u64,
     pending_page: Option<usize>,
-    failed_pages: HashSet<usize>,
     status: String,
 }
 
@@ -37,15 +58,14 @@ impl PdfKestrelApp {
         Self {
             _menu: native_menu,
             file_path: None,
-            page_textures: Vec::new(),
-            page_info: Vec::new(),
             scroll_to_page: None,
+            pages: Vec::new(),
+            cached_pages: Vec::new(),
 
             render_tx,
             render_rx,
             document_id: 0,
             pending_page: None,
-            failed_pages: HashSet::new(),
             status: String::new(),
         }
     }
@@ -70,10 +90,10 @@ impl PdfKestrelApp {
         });
         egui::Panel::left("page_navigation").show(ui, |ui| {
             ui.heading("Pages");
-            ui.label(format!("{} pages", self.page_textures.len()));
+            ui.label(format!("{} pages", self.pages.len()));
             ui.separator();
             egui::ScrollArea::vertical().show(ui, |ui| {
-                for index in 0..self.page_textures.len() {
+                for index in 0..self.pages.len() {
                     if ui.button(format!("Page {}", index + 1)).clicked() {
                         self.scroll_to_page = Some(index);
                     };
@@ -83,36 +103,46 @@ impl PdfKestrelApp {
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::both().show(ui, |ui| {
                 ui.vertical_centered(|ui| {
-                    let mut visible_pages: Vec<usize> = Vec::new();
+                    let mut first_visible: Option<usize> = None;
+                    let mut last_visible: Option<usize> = None;
+                    let mut render_candidate: Option<usize> = None;
 
-                    for (index, info) in self.page_info.iter().enumerate() {
-                        // Calculate the page dimensions
-                        let scale = (1000.0 / info.width).min(2000.0 / info.height);
-
-                        let size = egui::vec2(info.width * scale, info.height * scale);
-
+                    for (index, page) in self.pages.iter().enumerate() {
                         // Reserve space for the page
-                        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+                        let (rect, response) =
+                            ui.allocate_exact_size(page.display_size, egui::Sense::hover());
 
                         let is_visible = ui.is_rect_visible(rect);
 
                         if is_visible {
-                            visible_pages.push(index);
-                        }
+                            first_visible.get_or_insert(index);
 
-                        // Draw the blank page
-                        ui.painter().rect_filled(rect, 0.0, egui::Color32::WHITE);
+                            last_visible = Some(index);
 
-                        if let Some(texture) = &self.page_textures[index] {
-                            ui.painter().image(
-                                texture.id(),
-                                rect,
-                                egui::Rect::from_min_max(
-                                    egui::pos2(0.0, 0.0),
-                                    egui::pos2(1.0, 1.0),
-                                ),
-                                egui::Color32::WHITE,
-                            );
+                            ui.painter().rect_filled(rect, 0.0, egui::Color32::WHITE);
+
+                            match &page.render_state {
+                                PageRenderState::Ready(texture) => {
+                                    ui.painter().image(
+                                        texture.id(),
+                                        rect,
+                                        egui::Rect::from_min_max(
+                                            egui::pos2(0.0, 0.0),
+                                            egui::pos2(1.0, 1.0),
+                                        ),
+                                        egui::Color32::WHITE,
+                                    );
+                                }
+
+                                PageRenderState::Unrendered
+                                    if render_candidate.is_none()
+                                        && self.pending_page.is_none() =>
+                                {
+                                    render_candidate = Some(index);
+                                }
+
+                                _ => {}
+                            }
                         }
                         ui.add_space(10.0);
 
@@ -123,31 +153,24 @@ impl PdfKestrelApp {
                         }
                     }
 
-                    if let (Some(&first), Some(&last)) =
-                        (visible_pages.first(), visible_pages.last())
-                    {
+                    if let (Some(first), Some(last)) = (first_visible, last_visible) {
                         let keep_start = first.saturating_sub(2);
                         let keep_end = last.saturating_add(2);
 
-                        for (index, texture) in self.page_textures.iter_mut().enumerate() {
-                            if (index < keep_start || index > keep_end) && texture.is_some() {
-                                *texture = None;
-                                println!("Evicted page {}", index + 1);
-                            }
-                        }
+                        self.evict_unused_textures(keep_start, keep_end);
 
                         if self.pending_page.is_none() {
-                            let neighbours = [first.checked_sub(1), last.checked_add(1)];
+                            let candidate = render_candidate.or_else(|| {
+                                let neighbours = [first.checked_sub(1), last.checked_add(1)];
 
-                            let candidate = visible_pages
-                                .iter()
-                                .copied()
-                                .chain(neighbours.into_iter().flatten())
-                                .find(|&index| {
-                                    index < self.page_textures.len()
-                                        && self.page_textures[index].is_none()
-                                        && !self.failed_pages.contains(&index)
-                                });
+                                neighbours.into_iter().flatten().find(|&index| {
+                                    index < self.pages.len()
+                                        && matches!(
+                                            &self.pages[index].render_state,
+                                            PageRenderState::Unrendered
+                                        )
+                                })
+                            });
 
                             if let Some(index) = candidate {
                                 let density = ui.ctx().pixels_per_point().min(2.0);
@@ -187,9 +210,8 @@ impl PdfKestrelApp {
         if let Some(path) = selected_file {
             self.document_id += 1;
 
-            self.page_info.clear();
-            self.page_textures.clear();
-            self.failed_pages.clear();
+            self.pages.clear();
+            self.cached_pages.clear();
             self.pending_page = None;
             self.scroll_to_page = None;
             self.file_path = Some(path.clone());
@@ -213,11 +235,10 @@ impl PdfKestrelApp {
                     result,
                 } if document_id == self.document_id => match result {
                     Ok(info) => {
-                        self.page_textures = vec![None; info.len()];
-                        self.page_info = info;
+                        self.pages = info.into_iter().map(Page::new).collect();
                         self.status.clear();
 
-                        if !self.page_info.is_empty() {
+                        if !self.pages.is_empty() {
                             self.scroll_to_page = Some(0);
                         }
                     }
@@ -241,13 +262,12 @@ impl PdfKestrelApp {
                                 egui::TextureOptions::LINEAR,
                             );
 
-                            self.page_textures[index] = Some(texture);
-
-                            println!("Received page {}", index + 1);
+                            self.pages[index].render_state = PageRenderState::Ready(texture);
+                            self.cached_pages.push(index);
                         }
                         Err(error) => {
-                            self.failed_pages.insert(index);
-                            println!("Rendering failed: {error}");
+                            self.pages[index].render_state = PageRenderState::Failed;
+                            eprintln!("Rendering failed: {error}");
                         }
                     }
                 }
@@ -259,6 +279,19 @@ impl PdfKestrelApp {
                 _ => {}
             }
         }
+    }
+
+    fn evict_unused_textures(&mut self, keep_start: usize, keep_end: usize) {
+        let pages = &mut self.pages;
+
+        self.cached_pages.retain(|&index| {
+            if index < keep_start || index > keep_end {
+                pages[index].render_state = PageRenderState::Unrendered;
+                false
+            } else {
+                true
+            }
+        });
     }
 }
 
@@ -276,7 +309,7 @@ impl eframe::App for PdfKestrelApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        if self.page_textures.is_empty() {
+        if self.pages.is_empty() {
             self.welcome_view(ui);
         } else {
             self.document_view(ui);
