@@ -6,6 +6,10 @@ use std::thread;
 
 use crate::pdf;
 
+pub enum RenderTarget {
+    Document,
+    Thumbnail,
+}
 pub enum RenderRequest {
     Open {
         document_id: u64,
@@ -16,6 +20,7 @@ pub enum RenderRequest {
         index: usize,
         width: i32,
         height: i32,
+        target: RenderTarget,
     },
 }
 
@@ -27,6 +32,7 @@ pub enum RenderResult {
     Rendered {
         document_id: u64,
         index: usize,
+        target: RenderTarget,
         result: Result<egui::ColorImage, String>,
     },
     StartupFailed(String),
@@ -95,6 +101,7 @@ pub fn start(ctx: egui::Context) -> (Sender<RenderRequest>, Receiver<RenderResul
                     index,
                     width,
                     height,
+                    target,
                 } => {
                     let result = match &document {
                         Some((id, pdf_document)) if *id == document_id => {
@@ -107,6 +114,7 @@ pub fn start(ctx: egui::Context) -> (Sender<RenderRequest>, Receiver<RenderResul
                     RenderResult::Rendered {
                         document_id,
                         index,
+                        target,
                         result,
                     }
                 }
