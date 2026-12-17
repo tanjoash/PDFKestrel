@@ -1,7 +1,6 @@
 mod app;
 mod menu;
 mod pdf;
-mod renderer;
 
 fn main() -> eframe::Result {
     let app_name: &str = "PDFKestrel";

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
-use crate::pdf;
+use super::engine;
 
 pub enum RenderTarget {
     Document,
@@ -27,7 +27,7 @@ pub enum RenderRequest {
 pub enum RenderResult {
     Opened {
         document_id: u64,
-        result: Result<Vec<pdf::PageInfo>, String>,
+        result: Result<Vec<engine::PageInfo>, String>,
     },
     Rendered {
         document_id: u64,
@@ -48,7 +48,7 @@ fn render_image(
         .set_target_width(width)
         .set_maximum_height(height);
 
-    let image = pdf::render_page(document, index as PdfPageIndex, &config)?;
+    let image = engine::render_page(document, index as PdfPageIndex, &config)?;
 
     let rgba = image.into_rgba8();
 
@@ -65,7 +65,7 @@ pub fn start(ctx: egui::Context) -> (Sender<RenderRequest>, Receiver<RenderResul
     let (result_tx, result_rx) = mpsc::channel::<RenderResult>();
 
     thread::spawn(move || {
-        let pdfium = match pdf::init_pdfium() {
+        let pdfium = match engine::init_pdfium() {
             Ok(pdfium) => pdfium,
             Err(error) => {
                 let _ = result_tx.send(RenderResult::StartupFailed(error.to_string()));
@@ -84,7 +84,7 @@ pub fn start(ctx: egui::Context) -> (Sender<RenderRequest>, Receiver<RenderResul
                     let result = pdfium
                         .load_pdf_from_file(&path, None)
                         .and_then(|pdf_document| {
-                            let info = pdf::get_page_info(&pdf_document)?;
+                            let info = engine::get_page_info(&pdf_document)?;
                             document = Some((document_id, pdf_document));
                             Ok(info)
                         })
